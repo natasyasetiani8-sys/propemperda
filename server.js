@@ -21,16 +21,15 @@ const HOST = env.HOST || '0.0.0.0';
 const DATA_DIR = path.resolve(env.DATA_DIR || path.join(ROOT, 'data'));
 const UPLOAD_DIR = path.resolve(env.UPLOAD_DIR || path.join(ROOT, 'uploads'));
 const PUBLIC_DIR = path.join(ROOT, 'public');
-const ROOT_STATIC_FILES = new Map([
-  ['/', 'frontend.html'],
-  ['/admin/', 'index.html'],
-]);
 const MAX_UPLOAD_MB = Number(env.MAX_UPLOAD_MB) || 25;
 const MAX_UPLOAD = MAX_UPLOAD_MB * 1024 * 1024;
 const SESSION_HOURS = 12;
 const COOKIE_SECURE = env.COOKIE_SECURE === '1';
 const TRUST_PROXY = env.TRUST_PROXY === '1';
-const CORS_ORIGIN = env.CORS_ORIGIN || '';
+// Daftar origin front end yang boleh memanggil API publik (pisahkan dengan koma), mis. https://situs-anda.netlify.app
+const CORS_ORIGINS = (env.CORS_ORIGIN || '').split(',').map((o) => o.trim().replace(/\/+$/, '')).filter(Boolean);
+// Alamat publik server ini (untuk tautan berkas unggahan yang dibaca front end di domain lain), mis. https://api.contoh.go.id
+const PUBLIC_BASE_URL = (env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
 for (const d of [DATA_DIR, UPLOAD_DIR, path.join(DATA_DIR, 'backup')]) fs.mkdirSync(d, { recursive: true });
 
 // ---------- Konstanta domain ----------
@@ -189,11 +188,25 @@ async function readJsonBody(req) {
   const raw = (await readBody(req)).toString('utf8');
   try { return raw ? JSON.parse(raw) : {}; } catch { throw bad('Format JSON tidak valid'); }
 }
+// Body survei dari front end bisa berupa form-urlencoded (URLSearchParams), multipart, JSON, atau text/plain.
 async function readSurveyBody(req) {
-  const contentType = String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase();
-  if (contentType !== 'application/x-www-form-urlencoded') return readJsonBody(req);
-  const raw = (await readBody(req, 64 * 1024)).toString('utf8');
-  return Object.fromEntries(new URLSearchParams(raw));
+  const type = String(req.headers['content-type'] || '').toLowerCase();
+  const raw = await readBody(req);
+  const text = raw.toString('utf8');
+  const asJson = () => { try { return text ? JSON.parse(text) : {}; } catch { return null; } };
+  const asForm = () => Object.fromEntries(new URLSearchParams(text));
+  let data;
+  if (type.includes('application/json')) data = asJson();
+  else if (type.includes('application/x-www-form-urlencoded')) data = asForm();
+  else if (type.includes('multipart/form-data')) {
+    try {
+      const out = {};
+      for (const [k, v] of await new Response(raw, { headers: { 'content-type': req.headers['content-type'] } }).formData()) if (typeof v === 'string') out[k] = v;
+      data = out;
+    } catch { data = null; }
+  } else data = asJson() ?? asForm();
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw bad('Format data tidak valid');
+  return data;
 }
 function saveUpload(req, name) {
   return new Promise((resolve, reject) => {
@@ -274,10 +287,52 @@ const on = (method, pattern, handler, opts = {}) => routes.push({ method, re: ne
 const ID = '(?<id>[a-f0-9]+)';
 
 // Publik
-on('GET', '/api/public', ({ res }) => {
+// Bentuk data disesuaikan dengan kebutuhan front end dashboard:
+//  - progress : "done,done,pending,pending,pending" (5 tahap, sama dengan data-progress di front end)
+//  - stage    : nama tahap yang sedang berjalan
+//  - summary  : jumlah per pengusul & per tahap untuk setiap tahun (bahan grafik)
+const progressOf = (completed) => STAGES.map((_, i) => (i < completed ? 'done' : 'pending')).join(',');
+const stageOf = (completed) => STAGES[Math.min(completed, STAGES.length - 1)];
+function summarize(list) {
+  const pengusul = Object.fromEntries(INITIATORS.map((i) => [i, 0]));
+  const status = Object.fromEntries(STAGES.map((st) => [st, 0]));
+  for (const r of list) {
+    pengusul[r.initiator] += 1;
+    STAGES.forEach((st, i) => { if (r.completed > i) status[st] += 1; });
+  }
+  return { total: list.length, pengusul, status };
+}
+// Berkas unggahan disimpan sebagai /uploads/..., tetapi front end di domain lain butuh alamat lengkap.
+function publicBase(req) {
+  if (PUBLIC_BASE_URL) return PUBLIC_BASE_URL;
+  if (!req.headers.origin) return ''; // permintaan satu-asal (situs bawaan server): tautan relatif sudah benar
+  const proto = (TRUST_PROXY && String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim()) || 'http';
+  return `${proto}://${req.headers.host}`;
+}
+const absUrl = (u, base) => (base && typeof u === 'string' && u.startsWith('/uploads/') ? base + u : u);
+function publicPayload(req) {
+  const base = publicBase(req);
   const years = [...new Set([...db.propemperda, ...db.ranperda].map((x) => x.year))].sort();
-  json(res, 200, { years, propemperda: db.propemperda, ranperda: db.ranperda, survey: SURVEY, visits: stats.total });
-}, { cors: true });
+  const summary = {};
+  for (const y of years) summary[y] = summarize(db.ranperda.filter((r) => r.year === y));
+  return {
+    years,
+    stages: STAGES,
+    propemperda: db.propemperda.map((d) => ({ ...d, url: absUrl(d.url, base) })),
+    ranperda: db.ranperda.map((r) => ({
+      ...r,
+      progress: progressOf(r.completed),
+      stage: stageOf(r.completed),
+      docs: Object.fromEntries(STAGES.map((st) => [st, (r.docs?.[st] || []).map((d) => ({ ...d, url: absUrl(d.url, base) }))])),
+    })),
+    summary,
+    survey: SURVEY,
+    visits: stats.total,
+  };
+}
+on('GET', '/api/public', ({ req, res }) => json(res, 200, publicPayload(req)), { cors: true });
+
+on('GET', '/api/visits', ({ res }) => json(res, 200, { status: 'success', total: stats.total }), { cors: true });
 
 on('POST', '/api/visit', ({ res, ip }) => {
   if (blocked(`visit:${ip}`, 60)) throw bad('Terlalu banyak permintaan', 429);
@@ -287,9 +342,11 @@ on('POST', '/api/visit', ({ res, ip }) => {
   stats.days[d] = (stats.days[d] || 0) + 1;
   Object.keys(stats.days).sort().slice(0, -120).forEach((k) => delete stats.days[k]);
   scheduleStats();
-  json(res, 200, { total: stats.total });
+  json(res, 200, { status: 'success', total: stats.total });
 }, { cors: true });
 
+// Survei. Front end baru mengirim form-urlencoded dan membaca `status === 'success'`;
+// front end lama mengirim JSON dan membaca kode HTTP 2xx — keduanya dilayani.
 on('POST', '/api/survey', async ({ req, res, ip }) => {
   if (blocked(`survey:${ip}`, 5)) throw bad('Terlalu banyak pengiriman. Coba lagi nanti.', 429);
   const b = await readSurveyBody(req);
@@ -297,7 +354,8 @@ on('POST', '/api/survey', async ({ req, res, ip }) => {
   if (!nama) throw bad('Nama wajib diisi');
   const q = SURVEY_QUESTIONS.map((_, i) => {
     const v = Number(b[`q${i + 1}`]);
-    if (!Number.isInteger(v) || v < 1 || v > 5) throw bad(`Penilaian nomor ${i + 1} belum diisi`);
+    if (b[`q${i + 1}`] === undefined || b[`q${i + 1}`] === '') throw bad(`Penilaian nomor ${i + 1} belum diisi`);
+    if (!Number.isInteger(v) || v < 1 || v > 5) throw bad(`Penilaian nomor ${i + 1} harus bernilai 1 sampai 5`);
     return v;
   });
   const entry = { id: newId(), at: new Date().toISOString(), nama, q };
@@ -457,13 +515,6 @@ function serveStatic(req, res, pathname) {
     if (!/^[\w][\w.-]*$/.test(name)) throw bad('Berkas tidak ditemukan', 404);
     return sendFile(req, res, path.join(UPLOAD_DIR, name), { upload: true });
   }
-  const rootFile = ROOT_STATIC_FILES.get(p);
-  if (rootFile) {
-    const file = p === '/admin/' && fs.existsSync(path.join(PUBLIC_DIR, 'admin', 'index.html'))
-      ? path.join(PUBLIC_DIR, 'admin', 'index.html')
-      : path.join(ROOT, rootFile);
-    return sendFile(req, res, file);
-  }
   if (p.endsWith('/')) p += 'index.html';
   const file = path.resolve(PUBLIC_DIR, '.' + p);
   if (!file.startsWith(PUBLIC_DIR + path.sep)) throw bad('Akses ditolak', 403);
@@ -485,22 +536,24 @@ const server = http.createServer(async (req, res) => {
     }
 
     const route = routes.find((r) => r.method === req.method && r.re.test(pathname));
-    const cors = CORS_ORIGIN && (route?.cors || req.method === 'OPTIONS');
-    if (cors) {
-      res.setHeader('Access-Control-Allow-Origin', CORS_ORIGIN);
+    const origin = req.headers.origin;
+    const originAllowed = !!origin && CORS_ORIGINS.includes(origin);
+    if (originAllowed && (route?.cors || req.method === 'OPTIONS')) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Max-Age', '86400');
     }
     if (req.method === 'OPTIONS') { res.writeHead(204); return res.end(); }
     if (!route) throw bad('Endpoint tidak ditemukan', 404);
 
-    if (req.method !== 'GET') {
-      const origin = req.headers.origin;
-      if (origin && origin !== CORS_ORIGIN) {
-        let host = '';
-        try { host = new URL(origin).host; } catch {}
-        if (host !== req.headers.host) throw bad('Asal permintaan ditolak', 403);
-      }
+    if (req.method !== 'GET' && origin) {
+      let host = '';
+      try { host = new URL(origin).host; } catch {}
+      const sameHost = host === req.headers.host;
+      // Endpoint admin hanya boleh dipanggil dari halaman server ini sendiri; endpoint publik juga dari origin front end yang diizinkan.
+      if (!sameHost && !(route.cors && originAllowed)) throw bad('Asal permintaan ditolak. Pastikan CORS_ORIGIN berisi alamat situs front end.', 403);
     }
     if (route.admin) {
       if (!readSession(req)) throw bad('Sesi berakhir. Silakan masuk lagi.', 401);
@@ -512,7 +565,7 @@ const server = http.createServer(async (req, res) => {
     if (status === 500) console.error(e);
     if (res.headersSent) return res.destroy();
     const headers = status === 413 ? { Connection: 'close' } : {};
-    json(res, status, { error: status === 500 ? 'Terjadi kesalahan pada server' : e.message }, headers);
+    json(res, status, { status: 'error', error: status === 500 ? 'Terjadi kesalahan pada server' : e.message }, headers);
   }
 });
 

@@ -1,21 +1,21 @@
+# Nama harus SAMA dengan nama project di Workers Builds (dashboard Cloudflare),
+# supaya tidak muncul warning "Failed to match Worker name".
 name = "sipropemperda"
-main = "worker.js"
-compatibility_date = "2026-10-29"
+main = "src/index.js"
+compatibility_date = "2026-06-01"
 
 [vars]
 ADMIN_USER = "admin"
-CORS_ORIGIN = "https://siproperda-setwan-ntt.netlify.app"
-MAX_UPLOAD_MB = "25"
+# Origin frontend Netlify, persis sama (https, tanpa garis miring akhir).
+# Beberapa origin dipisah koma, mis. "https://situs.netlify.app,http://localhost:8888"
+CORS_ORIGIN = "https://GANTI-DENGAN-DOMAIN-NETLIFY-ANDA.netlify.app"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "sipropemperda"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
-migrations_dir = "migrations"
+# WAJIB diisi UUID asli dari: npx wrangler d1 list
+# Nilai kosong/placeholder = error 10021 seperti di log deploy Anda.
+database_id = "GANTI-DENGAN-UUID-DARI-wrangler-d1-list"
 
-[[r2_buckets]]
-binding = "UPLOADS"
-bucket_name = "sipropemperda-uploads"
-
-[triggers]
-crons = ["0 18 * * *"]
+# ADMIN_PASSWORD jangan ditulis di sini. Simpan sebagai secret:
+#   npx wrangler secret put ADMIN_PASSWORD
